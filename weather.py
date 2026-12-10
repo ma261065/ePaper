@@ -8,8 +8,7 @@ import esp32
 import framebuf
 import machine
 import network
-import socket
-import ujson
+import urequests
 try:
     import ntptime
 except ImportError:
@@ -55,18 +54,36 @@ NVS_KEY_DST_ENABLED = "dst_enabled"
 NVS_KEY_TARGET_ADDR = "target_addr"
 WIFI_SWITCH_ENABLE_PIN = 3
 WIFI_ANT_CONFIG_PIN = 14
-BOM_API_BASE = "http://api.weather.bom.gov.au/v1"
+BOM_API_BASE = "https://api.bom.gov.au/apikey/v1"
+BOM_API_HEADERS = {
+    "Accept": "application/json",
+    "Origin": "https://www.bom.gov.au",
+    "Referer": "https://www.bom.gov.au/",
+    "User-Agent": "MakeThisAPIOpenSource/1.0.0",
+}
+BOM_ICON_DESCRIPTORS = {
+    1: "sunny",
+    2: "clear",
+    3: "partly_cloudy",
+    4: "cloudy",
+    6: "hazy",
+    8: "light_rain",
+    9: "wind",
+    10: "fog",
+    11: "shower",
+    12: "rain",
+    13: "dusty",
+    14: "frost",
+    15: "snow",
+    16: "storm",
+    17: "light_rain",
+}
 BOM_LOCATION_QUERY = "Williamstown"  # Default, will be overridden by NVS
 BOM_LOCATION_STATE = "VIC"  # Default, will be overridden by NVS
-BOM_LOCATION_GEOHASH = ""
 FORECAST_DAYS = 8
 # Timezone defaults for Australian Eastern Time
 DEFAULT_TZ_OFFSET_SECONDS = 36000  # UTC+10 (10 hours in seconds)
 DEFAULT_DST_ENABLED = True
-
-# Pre-allocate HTTP response buffer once at startup (heap is clean).
-# Reused every cycle — never freed — so it can't cause fragmentation.
-_HTTP_BUF = bytearray(24576)  # 24 KB, plenty for BOM API responses
 
 
 def urlencode_simple(value):
@@ -207,44 +224,17 @@ def http_get_json(url, retries=3, delay=2):
     for attempt in range(retries):
         gc.collect()
         try:
-            # Parse "http://host/path"
-            host_start = url.index('//') + 2
-            path_start = url.index('/', host_start)
-            host = url[host_start:path_start]
-            path = url[path_start:]
-
-            s = socket.socket()
-            s.settimeout(15)
+            response = urequests.get(url, headers=BOM_API_HEADERS)
             try:
-                addr = socket.getaddrinfo(host, 80, 0, socket.SOCK_STREAM)[0][-1]
-                s.connect(addr)
-
-                # Send request in small pieces (no string concat allocation)
-                s.send(b'GET ')
-                s.send(path.encode())
-                s.send(b' HTTP/1.0\r\nHost: ')
-                s.send(host.encode())
-                s.send(b'\r\n\r\n')
-
-                # Skip response headers
-                while True:
-                    line = s.readline()
-                    if not line or line == b'\r\n':
-                        break
-
-                # Read body into pre-allocated buffer (no large heap allocation)
-                mv = memoryview(_HTTP_BUF)
-                total = 0
-                while total < len(_HTTP_BUF):
-                    n = s.readinto(mv[total:])
-                    if not n:
-                        break
-                    total += n
+                if response.status_code != 200:
+                    raise RuntimeError(
+                        "BOM API returned HTTP %d for %s"
+                        % (response.status_code, url)
+                    )
+                data = response.json()
             finally:
-                s.close()
-
-            return ujson.loads(mv[:total])
-
+                response.close()
+            return data
         except OSError as e:
             print("HTTP GET failed (Attempt %d/%d): %s" % (attempt + 1, retries, e))
             last_exc = e
@@ -261,51 +251,72 @@ def http_get_json(url, retries=3, delay=2):
 
 
 def resolve_bom_location(location_query=None, location_state=None):
-    """Resolve location name and geohash from BOM API.
+    """Resolve location name and forecast grid from the BOM API.
     
     Args:
         location_query: Location name (default: from global config)
         location_state: State code (default: from global config)
     
     Returns:
-        (geohash, location_name) tuple
+        (grid_x, grid_y, timezone, location_name) tuple
     """
     if location_query is None:
         location_query = _LOCATION_CONFIG["name"]
     if location_state is None:
         location_state = _LOCATION_CONFIG["state"]
         
-    if BOM_LOCATION_GEOHASH:
-        return BOM_LOCATION_GEOHASH, location_query
-
-    # Return cached geohash if available for this location
+    # Return cached forecast grid if available for this location
     cache_key = "%s_%s" % (location_query.lower(), location_state.lower())
-    if cache_key in _GEOHASH_CACHE:
-        return _GEOHASH_CACHE[cache_key]
+    if cache_key in _PLACE_CACHE:
+        return _PLACE_CACHE[cache_key]
 
-    search_url = "%s/locations?search=%s" % (BOM_API_BASE, urlencode_simple(location_query))
+    search_name = "%s %s" % (location_query, location_state)
+    search_url = (
+        "%s/locations/places/autocomplete?name=%s&limit=5"
+        "&website-sort=true&include-states=true&include-districts=true"
+        % (BOM_API_BASE, urlencode_simple(search_name))
+    )
     payload = http_get_json(search_url)
-    locations = payload.get("data") or []
-    if not locations:
-        raise RuntimeError("No BOM location result for '%s'" % location_query)
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("No BOM place result for '%s'" % location_query)
 
     preferred = None
-    for location in locations:
-        if (location.get("state") or "").upper() == location_state.upper():
-            preferred = location
+    for candidate in candidates:
+        grid = (candidate.get("gridcells") or {}).get("forecast") or {}
+        if (
+            (candidate.get("state") or "").upper() == location_state.upper()
+            and grid.get("x") is not None
+            and grid.get("y") is not None
+        ):
+            preferred = candidate
             break
 
     if preferred is None:
-        preferred = locations[0]
+        for candidate in candidates:
+            grid = (candidate.get("gridcells") or {}).get("forecast") or {}
+            if grid.get("x") is not None and grid.get("y") is not None:
+                preferred = candidate
+                break
+    if preferred is None:
+        raise RuntimeError(
+            "No BOM forecast grid found for '%s'" % location_query
+        )
 
     loc_name = preferred.get("name", location_query)
     loc_state = preferred.get("state")
     if loc_state:
         loc_name = "%s, %s" % (loc_name, loc_state)
 
-    geohash = preferred.get("geohash")
-    _GEOHASH_CACHE[cache_key] = (geohash, loc_name)
-    return geohash, loc_name
+    grid = preferred["gridcells"]["forecast"]
+    result = (
+        grid["x"],
+        grid["y"],
+        preferred.get("timezone") or "",
+        loc_name,
+    )
+    _PLACE_CACHE[cache_key] = result
+    return result
 
 
 def _get_tz_offset(t_utc=None):
@@ -415,13 +426,19 @@ def _date_str_local(date_iso):
     return tm[2], tm[1]
 
 def fetch_bom_daily_forecast(limit_days):
-    geohash, location_name = resolve_bom_location()
-    if not geohash:
-        raise RuntimeError("BOM location geohash missing")
+    grid_x, grid_y, timezone, location_name = resolve_bom_location()
+    if not timezone:
+        raise RuntimeError("BOM place timezone missing")
 
-    daily_url = "%s/locations/%s/forecasts/daily" % (BOM_API_BASE, geohash)
+    timezone_param = urlencode_simple(timezone).replace("/", "%2F")
+    daily_url = "%s/forecasts/daily/%s/%s?timezone=%s" % (
+        BOM_API_BASE,
+        grid_x,
+        grid_y,
+        timezone_param,
+    )
     payload = http_get_json(daily_url)
-    rows = payload.get("data") or []
+    rows = (payload.get("fcst") or {}).get("daily") or []
     if not rows:
         raise RuntimeError("BOM daily forecast has no data")
 
@@ -429,24 +446,34 @@ def fetch_bom_daily_forecast(limit_days):
     max_rows = min(limit_days, len(rows))
     for idx in range(max_rows):
         row = rows[idx]
-        rain = row.get("rain") or {}
-        amount = rain.get("amount") or {}
-        date_value = row.get("date", "")
+        surf_air = (row.get("atm") or {}).get("surf_air") or {}
+        precip = surf_air.get("precip") or {}
+        weather = surf_air.get("weather") or {}
+        date_value = row.get("date_utc", "")
         
         # Calculate local date components
         d_num, m_num = _date_str_local(date_value)
+        icon_code = weather.get("icon_code")
 
         forecasts.append({
             "weekday": _weekday_name(date_value),
             "date_short": "{:02d}/{:02d}".format(d_num, m_num) if d_num else "--/--",
             "day_num": d_num,
             "month_num": m_num,
-            "temp_min": row.get("temp_min"),
-            "temp_max": row.get("temp_max"),
-            "rain_chance": rain.get("chance"),
-            "rain_lower": amount.get("lower_range", 0),
-            "rain_upper": amount.get("upper_range", 0),
-            "icon": row.get("icon_descriptor") or "cloudy",
+            "temp_min": (
+                None
+                if surf_air.get("temp_min_cel") is None
+                else round(surf_air.get("temp_min_cel"))
+            ),
+            "temp_max": (
+                None
+                if surf_air.get("temp_max_cel") is None
+                else round(surf_air.get("temp_max_cel"))
+            ),
+            "rain_chance": precip.get("any_probability_percent"),
+            "rain_lower": precip.get("exceeding_75percentchance_total_mm", 0),
+            "rain_upper": precip.get("exceeding_25percentchance_total_mm", 0),
+            "icon": BOM_ICON_DESCRIPTORS.get(icon_code, "cloudy"),
             "now": row.get("now"),
         })
 
@@ -843,7 +870,7 @@ async def run_update_cycle(wlan=None):
     if USE_WEATHER_SOURCE:
         print("Fetching BOM daily forecast...")
         gc.collect()
-        print("Free memory before HTTP: %d bytes" % gc.mem_free())
+        _heap_info("before-http")
         forecast = None
         last_err = None
         for i in range(5):
@@ -876,9 +903,12 @@ async def run_update_cycle(wlan=None):
             gc.collect()
             print("Free memory after WiFi off: %d bytes" % gc.mem_free())
 
+        _heap_info("after-http-wifi-off")
+
         image_data = render_weather_to_raw(BMP_WIDTH, BMP_HEIGHT, DISPLAY_WIDTH, DISPLAY_HEIGHT, forecast)
         del forecast
         gc.collect()
+        _heap_info("after-render")
         print("Rendered weather -> raw bytes:", len(image_data))
     else:
         image_data = bmp_to_raw_bw_color(BMP_PATH, BMP_WIDTH, BMP_HEIGHT, DISPLAY_WIDTH, DISPLAY_HEIGHT)
@@ -886,7 +916,7 @@ async def run_update_cycle(wlan=None):
 
     # Upload to BLE display
     gc.collect()
-    print("Free memory before BLE: %d bytes" % gc.mem_free())
+    _heap_info("before-ble")
     if BLEDisplay:
         try:
             display = BLEDisplay(target_addr, 
@@ -897,6 +927,8 @@ async def run_update_cycle(wlan=None):
         except Exception as e:
             print("BLE upload failed:", e)
             raise
+        finally:
+            _heap_info("after-ble")
     else:
         print("Error: BLEDisplay module not available")
         print("Make sure ble_display.py is uploaded to the device")
@@ -914,8 +946,8 @@ _LOCATION_CONFIG = {
     "state": BOM_LOCATION_STATE
 }
 
-# Geohash cache: {"location_state": (geohash, display_name)}
-_GEOHASH_CACHE = {}
+# Place cache: {"location_state": (grid_x, grid_y, timezone, display_name)}
+_PLACE_CACHE = {}
 
 
 def set_timezone_config(tz_offset_seconds, dst_enabled):
@@ -965,6 +997,15 @@ def _calc_sleep_seconds():
     return sleep_seconds
 
 
+import micropython
+
+def _heap_info(label=""):
+    """Print short heap summary including C heap (max new split)."""
+    gc.collect()
+    print("--- HEAP [%s] ---" % label)
+    micropython.mem_info()
+
+
 async def main():
     print("Device starting main loop...")
 
@@ -994,6 +1035,7 @@ async def main():
         gc.collect()
         free = gc.mem_free()
         print("Free memory: %d bytes" % free)
+        _heap_info("loop-start")
         if free < 100000:
             print("Memory critically low (%d bytes). Rebooting to reclaim..." % free)
             time.sleep(2)
@@ -1016,6 +1058,8 @@ async def main():
                     print("Wi-Fi connection failed after %d attempts. Rebooting..." % WIFI_CONNECT_RETRIES)
                     time.sleep(5)
                     machine.reset()
+
+                _heap_info("after-wifi")
 
                 # 2. Sync NTP time
                 if ntptime:
@@ -1059,6 +1103,11 @@ async def main():
                 chunk = 60 if remaining > 60 else remaining
                 await asyncio.sleep(chunk)
                 remaining -= chunk
+
+            # System/C heap leaks each cycle (WiFi/BLE driver state).
+            # Only a full reset can reclaim it.
+            print("Resetting to reclaim system heap...")
+            machine.reset()
 
         except Exception as e:
             print("Error in main loop:", e)

@@ -108,7 +108,7 @@ So, always up for the challenge, I thought I'd roll my own. It is not an Access 
 
 After a bit of reverse engineering using some [BLE Debugging scripts](protocol.md#ble-debugging) I was able to figure out the protocol, which I documented [here](protocol.md)
 
-Once that was done, I wrote a simple app to scan for the display's BLE advertisement, then connect to it and send some image data to it. For the image data I made a simple web call to to Australian Bureau of Meteorology web API to gather some weather data.
+Once that was done, I wrote a simple app to scan for the display's BLE advertisement, then connect to it and send some image data to it. The app uses BOM's newer place/grid API (`api.bom.gov.au/apikey/v1`) to resolve the configured location and fetch daily forecasts. This API currently backs BOM's website, but is undocumented and may change.
 
 You may need to tweak this for your country's weather service if you are outside Australia, but the principles remain the same and I'm sure that you can figure it out.
 
@@ -206,7 +206,7 @@ Current Australian timezone support:
 The codebase is modular to allow reuse of the display protocol implementation in other projects:
 
 - **weather.py**: Main application
-  - Weather data fetching from BoM API
+  - Weather data fetching from the newer BOM place/grid API
   - Display image rendering
   - WiFi and NTP time synchronization
   - Update scheduling (5:30 AM, 1:00 PM local time)
